@@ -1,0 +1,140 @@
+# ============================================================
+# Pipeline CI/CD — devops-ci-python-app
+# ============================================================
+# Ce fichier définit le pipeline automatisé qui s'exécute
+# à chaque push ou pull request sur la branche main.
+#
+# Les 3 jobs s'enchaînent dans cet ordre :
+#   1. test     → lance les tests unitaires pytest
+#   2. build    → construit l'image Docker
+#   3. scan     → scanne l'image avec Trivy (CVE)
+#   4. deploy   → déploie sur AWS EC2 (seulement sur main)
+# ============================================================
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+env:
+  IMAGE_NAME: devops-ci-python-app
+
+jobs:
+
+  # ──────────────────────────────────────────────
+  # JOB 1 : Tests unitaires
+  # ──────────────────────────────────────────────
+  test:
+    name: 🧪 Tests unitaires
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout du code
+        uses: actions/checkout@v4
+
+      - name: Installer Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Lancer les tests avec couverture
+        run: pytest tests/ -v --cov=app --cov-report=term-missing
+
+  # ──────────────────────────────────────────────
+  # JOB 2 : Build Docker
+  # ──────────────────────────────────────────────
+  build:
+    name: 🐳 Build Docker
+    runs-on: ubuntu-latest
+    needs: test   # ← ce job attend que "test" réussisse
+
+    steps:
+      - name: Checkout du code
+        uses: actions/checkout@v4
+
+      - name: Construire l'image Docker
+        run: docker build -t ${{ env.IMAGE_NAME }}:latest .
+
+      - name: Sauvegarder l'image (pour le job scan)
+        run: docker save ${{ env.IMAGE_NAME }}:latest -o image.tar
+
+      - name: Uploader l'image en artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar
+
+  # ──────────────────────────────────────────────
+  # JOB 3 : Scan de sécurité avec Trivy
+  # ──────────────────────────────────────────────
+  scan:
+    name: 🔒 Scan CVE Trivy
+    runs-on: ubuntu-latest
+    needs: build   # ← attend que "build" réussisse
+
+    steps:
+      - name: Télécharger l'image Docker
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Charger l'image Docker
+        run: docker load -i image.tar
+
+      - name: Installer Trivy
+        run: |
+          sudo apt-get install -y wget apt-transport-https gnupg
+          wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+          echo "deb https://aquasecurity.github.io/trivy-repo/deb generic main" | sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update && sudo apt-get install -y trivy
+
+      - name: Scanner l'image avec Trivy
+        run: |
+          trivy image \
+            --exit-code 0 \
+            --severity HIGH,CRITICAL \
+            --format table \
+            ${{ env.IMAGE_NAME }}:latest
+        # --exit-code 0 → le pipeline ne s'arrête pas même si des CVE sont trouvées
+        # Mettre --exit-code 1 pour bloquer le déploiement en cas de CRITICAL
+
+  # ──────────────────────────────────────────────
+  # JOB 4 : Déploiement sur AWS EC2
+  # Seulement sur push vers main (pas sur les PRs)
+  # ──────────────────────────────────────────────
+  deploy:
+    name: 🚀 Deploy AWS EC2
+    runs-on: ubuntu-latest
+    needs: scan   # ← attend que le scan réussisse
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: Checkout du code
+        uses: actions/checkout@v4
+
+      - name: Déployer sur EC2 via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}         # IP publique de l'EC2
+          username: ${{ secrets.EC2_USER }}      # ex: ubuntu ou ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}        # Clé privée SSH (contenu du .pem)
+          script: |
+            # Arrêter et supprimer l'ancien conteneur s'il existe
+            docker stop scanner-app 2>/dev/null || true
+            docker rm scanner-app 2>/dev/null || true
+
+            # Naviguer dans le dossier du projet (cloné au préalable sur l'EC2)
+            cd ~/devops-ci-python-app
+
+            # Mettre à jour le code
+            git pull origin main
+
+            # Rebuild et relancer le conteneur
+            docker build -t devops-ci-python-app:latest .
+            docker run -d --name scanner-app devops-ci-python-app:latest
